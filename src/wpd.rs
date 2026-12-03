@@ -159,16 +159,16 @@ impl Device {
         }
     }
 
-    /// Uploads `src` as `name` under `parent`, calling `progress(bytes_done)` per chunk.
+    /// Uploads `size` bytes from `src` as `name` under `parent`, calling
+    /// `progress(bytes_done)` per chunk.
     pub fn upload(
         &self,
         parent: &str,
         name: &str,
-        src: &std::path::Path,
+        mut src: impl Read,
+        size: u64,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
-        let mut file = std::fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
-        let size = file.metadata()?.len();
         let (content_type, format) = format_for(name);
         let v: IPortableDeviceValues = create(&PortableDeviceValues)?;
         let mut stream: Option<IStream> = None;
@@ -188,7 +188,7 @@ impl Device {
         let mut buf = vec![0u8; (buf_size as usize).clamp(64 * 1024, 4 * 1024 * 1024)];
         let mut done = 0u64;
         loop {
-            let n = file.read(&mut buf)?;
+            let n = src.read(&mut buf)?;
             if n == 0 {
                 break;
             }

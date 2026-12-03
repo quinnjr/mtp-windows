@@ -1,7 +1,9 @@
+mod playlist;
 mod sync;
 mod wpd;
 
 use anyhow::{Context, Result, bail};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use sync::{Local, RemoteEntry};
 use wpd::{Device, ObjectInfo};
@@ -9,16 +11,20 @@ use wpd::{Device, ObjectInfo};
 const USAGE: &str = "\
 usage:
   mtp-spike list
-  mtp-spike sync <music-dir> [--device NAME] [--storage NAME] [--dest FOLDER] [--dry-run]
+  mtp-spike sync <music-dir> [--device NAME] [--storage NAME] [--dest FOLDER]
+                 [--playlists DIR] [--dry-run]
 
 sync mirrors <music-dir> into FOLDER (default: Music) on the device: copies new or
-size-changed files and DELETES device files under FOLDER that aren't in <music-dir>.";
+size-changed files and DELETES device files under FOLDER that aren't in <music-dir>.
+Playlists (.m3u/.m3u8) found in <music-dir> or DIR are rewritten to point at the synced
+songs and written as FOLDER/<name>.m3u8.";
 
 struct SyncArgs {
     src: PathBuf,
     device: Option<String>,
     storage: Option<String>,
     dest: String,
+    playlists: Option<PathBuf>,
     dry_run: bool,
 }
 
@@ -37,7 +43,7 @@ fn main() -> Result<()> {
 
 fn parse_sync(args: &[String]) -> Result<SyncArgs> {
     let mut it = args.iter();
-    let mut out = SyncArgs { src: PathBuf::new(), device: None, storage: None, dest: "Music".into(), dry_run: false };
+    let mut out = SyncArgs { src: PathBuf::new(), device: None, storage: None, dest: "Music".into(), playlists: None, dry_run: false };
     let mut src = None;
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().with_context(|| format!("{a} needs a value"));
@@ -45,6 +51,7 @@ fn parse_sync(args: &[String]) -> Result<SyncArgs> {
             "--device" => out.device = Some(val()?),
             "--storage" => out.storage = Some(val()?),
             "--dest" => out.dest = val()?,
+            "--playlists" => out.playlists = Some(PathBuf::from(val()?)),
             "--dry-run" | "-n" => out.dry_run = true,
             s if s.starts_with('-') => bail!("unknown flag {s}\n\n{USAGE}"),
             s => src = Some(PathBuf::from(s)),
@@ -85,8 +92,10 @@ fn pick<'a, T>(items: &'a [T], want: Option<&str>, name: impl Fn(&T) -> &str, wh
     }
 }
 
-fn walk_local(root: &Path) -> Result<Local> {
-    fn rec(root: &Path, dir: &Path, out: &mut Local) -> Result<()> {
+/// Returns the music files and folders, plus the playlist files found among them
+/// (playlists are not synced as-is; they're converted).
+fn walk_local(root: &Path) -> Result<(Local, Vec<PathBuf>)> {
+    fn rec(root: &Path, dir: &Path, out: &mut Local, lists: &mut Vec<PathBuf>) -> Result<()> {
         for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
@@ -98,7 +107,9 @@ fn walk_local(root: &Path) -> Result<Local> {
             let ft = e.file_type()?;
             if ft.is_dir() {
                 out.dirs.insert(rel);
-                rec(root, &path, out)?;
+                rec(root, &path, out, lists)?;
+            } else if ft.is_file() && playlist::is_playlist(&name) {
+                lists.push(path);
             } else if ft.is_file() {
                 out.files.insert(rel, e.metadata()?.len());
             }
@@ -106,7 +117,58 @@ fn walk_local(root: &Path) -> Result<Local> {
         Ok(())
     }
     let mut out = Local::default();
-    rec(root, root, &mut out)?;
+    let mut lists = Vec::new();
+    rec(root, root, &mut out, &mut lists)?;
+    Ok((out, lists))
+}
+
+fn find_playlists(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for e in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let e = e?;
+        let path = e.path();
+        if e.file_type()?.is_dir() {
+            find_playlists(&path, out)?;
+        } else if playlist::is_playlist(&e.file_name().to_string_lossy()) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Converts playlists and adds them to `local` as forced files at the sync root.
+/// Returns device-relative name -> file contents.
+fn add_playlists(local: &mut Local, sources: &[PathBuf], music_root: &Path, verbose: bool) -> Result<HashMap<String, Vec<u8>>> {
+    let index: HashMap<String, String> = local.files.keys().map(|p| (p.to_lowercase(), p.clone())).collect();
+    let mut taken: HashSet<String> = local
+        .files
+        .keys()
+        .chain(local.dirs.iter())
+        .filter(|p| !p.contains('/'))
+        .map(|p| p.to_lowercase())
+        .collect();
+    let mut out = HashMap::new();
+    for src in sources {
+        let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+        let dir = std::path::absolute(src.parent().unwrap_or(music_root))?;
+        let c = playlist::convert(&playlist::decode(&bytes), &dir, music_root, &index);
+        let name = playlist::device_name(src, &mut taken);
+        println!(
+            "Playlist {name}: {} tracks{}",
+            c.tracks,
+            if c.missing.is_empty() { String::new() } else { format!(", {} entries skipped", c.missing.len()) }
+        );
+        if verbose {
+            for m in c.missing.iter().take(5) {
+                println!("    skipped: {m}");
+            }
+            if c.missing.len() > 5 {
+                println!("    ... {} more", c.missing.len() - 5);
+            }
+        }
+        local.files.insert(name.clone(), c.text.len() as u64);
+        local.force.insert(name.clone());
+        out.insert(name, c.text.into_bytes());
+    }
     Ok(out)
 }
 
@@ -151,12 +213,17 @@ fn sync(a: SyncArgs) -> Result<()> {
         .find(|o| o.is_folder && o.name.eq_ignore_ascii_case(&a.dest));
 
     print!("Scanning... ");
-    let local = walk_local(&a.src)?;
+    let (mut local, mut lists) = walk_local(&a.src)?;
+    if let Some(dir) = &a.playlists {
+        find_playlists(dir, &mut lists)?;
+    }
     let remote = match &dest {
         Some(f) => walk_remote(&dev, &f.id)?,
         None => Vec::new(),
     };
     println!("{} local files, {} device files", local.files.len(), remote.iter().filter(|e| !e.is_folder).count());
+    let music_root = std::path::absolute(&a.src)?;
+    let generated = add_playlists(&mut local, &lists, &music_root, a.dry_run)?;
 
     let plan = sync::plan(&local, &remote);
     let upload_bytes: u64 = plan.upload.iter().map(|p| local.files[p]).sum();
@@ -212,9 +279,15 @@ fn sync(a: SyncArgs) -> Result<()> {
     let mut failed = 0;
     for (i, p) in plan.upload.iter().enumerate() {
         let size = local.files[p];
-        let src = a.src.join(p);
         let res = parent_id(&folders, p).and_then(|parent| {
-            dev.upload(&parent, split_parent(p).1, &src, |done| {
+            let src: Box<dyn std::io::Read> = match generated.get(p) {
+                Some(bytes) => Box::new(std::io::Cursor::new(bytes.as_slice())),
+                None => {
+                    let path = a.src.join(p);
+                    Box::new(std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?)
+                }
+            };
+            dev.upload(&parent, split_parent(p).1, src, size, |done| {
                 eprint!("\r  [{}/{total}] {p} {:>3}%", i + 1, (done * 100).checked_div(size).unwrap_or(100));
             })
         });

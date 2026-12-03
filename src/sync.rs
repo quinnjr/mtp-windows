@@ -16,6 +16,9 @@ pub struct Local {
     /// path -> size
     pub files: BTreeMap<String, u64>,
     pub dirs: BTreeSet<String>,
+    /// Files that are always replaced, even when the size matches (generated playlists:
+    /// reordering one keeps its size).
+    pub force: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -38,6 +41,7 @@ fn is_under(path: &str, dir: &str) -> bool {
 pub fn plan(local: &Local, remote: &[RemoteEntry]) -> Plan {
     let lfiles: BTreeMap<String, u64> = local.files.iter().map(|(p, s)| (key(p), *s)).collect();
     let ldirs: BTreeSet<String> = local.dirs.iter().map(|p| key(p)).collect();
+    let force: BTreeSet<String> = local.force.iter().map(|p| key(p)).collect();
 
     let mut remote = remote.to_vec();
     remote.sort_by_key(|e| key(&e.path));
@@ -55,7 +59,7 @@ pub fn plan(local: &Local, remote: &[RemoteEntry]) -> Plan {
         let keep = if e.is_folder {
             ldirs.contains(&k)
         } else {
-            lfiles.get(&k) == Some(&e.size)
+            lfiles.get(&k) == Some(&e.size) && !force.contains(&k)
         };
         if keep {
             if e.is_folder { kept_dirs.insert(k) } else { kept_files.insert(k) };
@@ -95,6 +99,7 @@ mod tests {
         Local {
             files: files.iter().map(|(p, s)| (p.to_string(), *s)).collect(),
             dirs: dirs.iter().map(|d| d.to_string()).collect(),
+            force: Default::default(),
         }
     }
 
@@ -136,5 +141,14 @@ mod tests {
         let p = plan(&l, &[r("1", "A", true, 0), r("2", "A/x.mp3", false, 1)]);
         assert_eq!(p.delete, vec![("1".into(), "A".into())]);
         assert_eq!(p.upload, vec!["A"]);
+    }
+
+    #[test]
+    fn forced_file_replaced_even_when_size_matches() {
+        let mut l = local(&[("Mix.m3u8", 10), ("a.mp3", 5)], &[]);
+        l.force.insert("Mix.m3u8".into());
+        let p = plan(&l, &[r("1", "mix.m3u8", false, 10), r("2", "a.mp3", false, 5)]);
+        assert_eq!(p.delete, vec![("1".into(), "mix.m3u8".into())]);
+        assert_eq!(p.upload, vec!["Mix.m3u8"]);
     }
 }
