@@ -1,11 +1,12 @@
-# mtp-spike
+# mtp-windows
 
-Sync a music folder from a Windows PC to an MTP device (Android phone, music player) over USB.
+A Rust library for syncing a music folder from a Windows PC to an MTP device (Android phone,
+music player) over USB.
 
 It talks to the device through the Windows Portable Devices (WPD) COM API, using the
 [`windows`](https://crates.io/crates/windows) crate directly. No extra drivers or libraries are needed.
 
-> **Status:** spike. It builds and the sync planning and playlist rewriting are unit-tested, but it has not yet been
+> **Status:** experimental. It builds and the sync planning and playlist rewriting are unit-tested, but it has not yet been
 > run against a real device. Use `--dry-run` first.
 
 ## Requirements
@@ -13,34 +14,36 @@ It talks to the device through the Windows Portable Devices (WPD) COM API, using
 - Windows with the MSVC Rust toolchain (`x86_64-pc-windows-msvc`)
 - The device connected over USB, unlocked, and set to **File transfer** (MTP) mode
 
-## Build
+## Library use
+
+```rust
+use mtp_windows::{mirror::{Mirror, Options}, wpd};
+
+let _com = wpd::Com::init()?;                       // COM must stay initialized
+let info = wpd::list_devices()?.into_iter().next().expect("no device");
+let dev = wpd::Device::open(&info.id)?;
+let storage = dev.storages()?.into_iter().next().expect("no storage");
+
+let m = Mirror::prepare(&dev, &storage.id, "D:\Music".as_ref(), &Options::default())?;
+// Inspect m.plan(), m.playlists(), m.upload_bytes() ... then:
+m.execute(&dev, |event| println!("{event:?}"))?;
+```
+
+`Mirror::prepare` scans and plans without touching the device; `execute` reports progress
+through `mirror::Event`.
+
+## Test CLI
+
+`examples/cli.rs` is a command-line harness for trying the library against a real device.
+It is not installed or shipped.
 
 ```powershell
-cargo build --release
+cargo run --example cli -- list
+cargo run --example cli -- sync <music-dir> [--device NAME] [--storage NAME] [--dest FOLDER]
+                               [--playlists DIR] [--dry-run]
 ```
 
-From WSL, build with the Windows toolchain and put the build output on the Windows drive:
-
-```sh
-cmd.exe /c "set CARGO_TARGET_DIR=C:\Users\<you>\.cache\mtp-spike-target&& cargo build --release --manifest-path $(wslpath -w Cargo.toml)"
-```
-
-## Usage
-
-### List devices
-
-```powershell
-mtp-spike list
-```
-
-Shows each connected device and its storages (e.g. "Internal shared storage").
-
-### Sync music
-
-```powershell
-mtp-spike sync <music-dir> [--device NAME] [--storage NAME] [--dest FOLDER]
-               [--playlists DIR] [--dry-run]
-```
+`list` shows each connected device and its storages (e.g. "Internal shared storage").
 
 | Option | Meaning |
 |---|---|
@@ -54,10 +57,15 @@ mtp-spike sync <music-dir> [--device NAME] [--storage NAME] [--dest FOLDER]
 Examples:
 
 ```powershell
-mtp-spike sync D:\Music --dry-run
-mtp-spike sync D:\Music
-mtp-spike sync D:\Music --device Pixel --storage "SD card" --dest Music
-mtp-spike sync D:\Music --playlists D:\Playlists
+cargo run --example cli -- sync D:\Music --dry-run
+cargo run --example cli -- sync D:\Music --device Pixel --storage "SD card" --dest Music
+cargo run --example cli -- sync D:\Music --playlists D:\Playlists
+```
+
+From WSL, build with the Windows toolchain and put the build output on the Windows drive:
+
+```sh
+cmd.exe /c "set CARGO_TARGET_DIR=C:\Users\<you>\.cache\mtp-windows-target&& cargo run --example cli --manifest-path $(wslpath -w Cargo.toml) -- list"
 ```
 
 ## How sync works
@@ -105,7 +113,9 @@ on the device. So playlists aren't copied as-is; each one is rewritten:
 - `src/wpd.rs`: safe wrapper over the WPD COM API (devices, browsing, upload, delete)
 - `src/sync.rs`: works out the mirror plan without touching the device (unit-tested)
 - `src/playlist.rs`: rewrites playlists for the device (unit-tested)
-- `src/main.rs`: command line and folder scanning
+- `src/mirror.rs`: folder scanning and running the sync (`Mirror::prepare` / `execute`)
+- `src/lib.rs`: crate root
+- `examples/cli.rs`: test command line
 
 ## Tests
 

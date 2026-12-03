@@ -90,7 +90,7 @@ impl Device {
     pub fn open(id: &str) -> Result<Self> {
         let client: IPortableDeviceValues = create(&PortableDeviceValues)?;
         unsafe {
-            client.SetStringValue(&WPD_CLIENT_NAME, w!("mtp-spike"))?;
+            client.SetStringValue(&WPD_CLIENT_NAME, w!("mtp-windows"))?;
             client.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 0)?;
             client.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 1)?;
             client.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0)?;
