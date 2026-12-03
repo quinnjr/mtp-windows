@@ -39,7 +39,21 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
+/// Connected MTP devices. Windows also exposes USB drives (protocol `MSC:`) and cameras
+/// (`PTP:`) as portable devices; those are left out. A device whose protocol can't be read
+/// is kept, so that the caller sees the error when opening it.
 pub fn list_devices() -> Result<Vec<DeviceInfo>> {
+    Ok(list_all_devices()?
+        .into_iter()
+        .filter(|d| match Device::open(&d.id).and_then(|dev| dev.protocol()) {
+            Ok(p) => p.to_ascii_uppercase().starts_with("MTP"),
+            Err(_) => true,
+        })
+        .collect())
+}
+
+/// Every portable device Windows knows about, whatever its protocol.
+pub fn list_all_devices() -> Result<Vec<DeviceInfo>> {
     let mgr: IPortableDeviceManager = create(&PortableDeviceManager)?;
     let mut count = 0u32;
     unsafe { mgr.GetDevices(std::ptr::null_mut(), &mut count)? };
@@ -138,6 +152,17 @@ impl Device {
         let is_folder = ct == WPD_CONTENT_TYPE_FOLDER || ct == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
         let size = unsafe { v.GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE) }.unwrap_or(0);
         Ok(ObjectInfo { id: id.to_string(), name, is_folder, size })
+    }
+
+    /// The transfer protocol the device reports, e.g. `MTP: 1.00`, or `MSC:` for a USB
+    /// drive that Windows also exposes as a portable device.
+    pub fn protocol(&self) -> Result<String> {
+        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
+        unsafe {
+            keys.Add(&WPD_DEVICE_PROTOCOL)?;
+            let v = self.props.GetValues(w!("DEVICE"), &keys)?;
+            Ok(take(v.GetStringValue(&WPD_DEVICE_PROTOCOL)?))
+        }
     }
 
     pub fn storages(&self) -> Result<Vec<ObjectInfo>> {
