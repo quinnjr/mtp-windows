@@ -1,41 +1,95 @@
 # mtp-windows
 
-A Rust library for syncing a music folder from a Windows PC to an MTP device (Android phone,
-music player) over USB.
+A Rust library that copies a music folder from a Windows PC to an MTP device, such as a
+music player or an Android phone, over USB. Playlists are included.
 
-It talks to the device through the Windows Portable Devices (WPD) COM API, using the
-[`windows`](https://crates.io/crates/windows) crate directly. No extra drivers or libraries are needed.
+It uses the Windows Portable Devices (WPD) API that ships with Windows, through the
+[`windows`](https://crates.io/crates/windows) crate. You don't need to install any drivers
+or other libraries.
 
-> **Status:** experimental. It builds and the sync planning and playlist rewriting are unit-tested, but it has not yet been
-> run against a real device. Use `--dry-run` first.
+> **Status:** experimental. The sync planning and the playlist conversion have unit tests.
+> Listing devices and storages works on real hardware (an Astell&Kern SP3000M). A full sync to a
+> device has not been tried yet. Do a dry run first.
 
 ## Requirements
 
-- Windows with the MSVC Rust toolchain (`x86_64-pc-windows-msvc`)
-- The device connected over USB, unlocked, and set to **File transfer** (MTP) mode
+- Windows, with the MSVC Rust toolchain (`x86_64-pc-windows-msvc`)
+- The device plugged in over USB, unlocked, and in **File transfer** (MTP) mode
 
-## Library use
+## Using the library
 
 ```rust
 use mtp_windows::{mirror::{Mirror, Options}, wpd};
 
-let _com = wpd::Com::init()?;                       // COM must stay initialized
+let _com = wpd::Com::init()?; // keep this alive while you use any device
+
 let info = wpd::list_devices()?.into_iter().next().expect("no device");
 let dev = wpd::Device::open(&info.id)?;
 let storage = dev.storages()?.into_iter().next().expect("no storage");
 
-let m = Mirror::prepare(&dev, &storage.id, "D:\Music".as_ref(), &Options::default())?;
-// Inspect m.plan(), m.playlists(), m.upload_bytes() ... then:
+let m = Mirror::prepare(&dev, &storage.id, r"D:\Music".as_ref(), &Options::default())?;
+println!("upload {}, delete {}", m.plan().upload.len(), m.plan().delete.len());
 m.execute(&dev, |event| println!("{event:?}"))?;
 ```
 
-`Mirror::prepare` scans and plans without touching the device; `execute` reports progress
-through `mirror::Event`.
+- `wpd::list_devices()` returns only MTP devices. Windows also lists USB drives and cameras
+  as portable devices, and these are left out. `wpd::list_all_devices()` returns all of them.
+- `Device::storages()` returns the device's storage areas, such as internal memory and an
+  SD card.
+- `Mirror::prepare` reads both folders and works out what to change, without changing
+  anything. Use `plan()`, `playlists()` and `upload_bytes()` to see what it will do.
+- `Mirror::execute` makes the changes and reports progress through `mirror::Event`.
+- `Options` sets the folder on the device (default `Music`) and an optional extra folder of
+  playlists.
+
+## How sync works
+
+Sync makes the device folder an exact copy of the PC folder. Changes go only from the PC
+to the device.
+
+> **Warning:** sync **deletes** anything in the device folder that isn't in the PC folder.
+> Files elsewhere on the device are not touched.
+
+1. Both folders are scanned.
+2. Files are matched by their path inside the folder, ignoring case, and their size is compared:
+   - Same path, same size: left as is.
+   - Same path, different size: replaced.
+   - Only on the device: deleted. Deleting a folder deletes everything in it.
+   - Only on the PC: uploaded.
+3. Deletes happen first to make space. Then new folders are created, then files are
+   uploaded. If one upload fails, the others still run, and the failures are reported at
+   the end.
+
+Hidden files (names starting with `.`), `desktop.ini` and `Thumbs.db` are skipped.
+Audio files (mp3, flac, m4a, aac, ogg, wav, wma) and cover images (jpg, png) are sent with
+their file type, so the device's music library picks them up.
+
+Modification dates aren't compared, because many devices report them wrongly. So if you
+edit a file's tags and its size stays the same, the change won't be synced. To force it,
+delete the file on the device.
+
+## Playlists
+
+Playlists on a PC usually contain full paths such as `D:\Music\Artist\Album\01 Song.mp3`,
+which the device can't follow. Each playlist is therefore rewritten instead of copied:
+
+- Each playlist is saved in the top level of the device folder as a UTF-8 `<name>.m3u8`
+  file. Its entries are paths inside that folder, such as `Artist/Album/01 Song.mp3`.
+  Android and most player apps can import playlists in this form.
+- The original entries can be full paths, paths relative to the playlist, or `file:///`
+  URLs. Matching ignores case. Track titles and lengths (`#EXTINF` lines) are kept.
+- Entries for files outside the music folder or missing from it are dropped, and so are
+  stream URLs. A dry run lists what was dropped.
+- Playlist files are read as UTF-8 if possible. Otherwise they're read as Latin-1, which
+  is close to the Windows-1252 encoding that older programs use.
+- If two playlists have the same name, ` (2)`, ` (3)` and so on are added to the later ones.
+- Playlists are uploaded on every sync, because reordering a playlist doesn't change its
+  size. A playlist deleted on the PC is deleted on the device too.
 
 ## Test CLI
 
-`examples/cli.rs` is a command-line harness for trying the library against a real device.
-It is not installed or shipped.
+`examples/cli.rs` is a small command-line program for testing the library with a real
+device. `cargo install` does not install it.
 
 ```powershell
 cargo run --example cli -- list
@@ -43,79 +97,40 @@ cargo run --example cli -- sync <music-dir> [--device NAME] [--storage NAME] [--
                                [--playlists DIR] [--dry-run]
 ```
 
-`list` shows each connected device and its storages (e.g. "Internal shared storage").
+`list` prints each MTP device and its storages, for example `Internal storage` and an
+SD card.
 
 | Option | Meaning |
 |---|---|
-| `<music-dir>` | Local folder to copy from (a Windows path) |
-| `--device NAME` | Pick the device whose name contains `NAME`. Required when more than one device is connected |
-| `--storage NAME` | Pick the storage whose name contains `NAME`. Defaults to the device's first storage |
-| `--dest FOLDER` | Folder on the device to sync into. Default: `Music`. Created if missing |
-| `--playlists DIR` | Also sync the `.m3u`/`.m3u8` playlists in `DIR` (searched recursively). Playlists inside `<music-dir>` are always included |
-| `--dry-run`, `-n` | Print the plan without changing anything. Also lists playlist entries that will be skipped |
+| `<music-dir>` | Folder on the PC to copy from |
+| `--device NAME` | Use the device whose name contains `NAME`. Needed only when more than one is connected |
+| `--storage NAME` | Use the storage whose name contains `NAME`. Default: the first one, usually internal memory |
+| `--dest FOLDER` | Folder on the device to copy into. Default: `Music`. Created if it doesn't exist |
+| `--playlists DIR` | Also take playlists from `DIR` and its subfolders. Playlists inside `<music-dir>` are always included |
+| `--dry-run`, `-n` | Print what would change without changing anything, including dropped playlist entries |
 
 Examples:
 
 ```powershell
 cargo run --example cli -- sync D:\Music --dry-run
-cargo run --example cli -- sync D:\Music --device Pixel --storage "SD card" --dest Music
+cargo run --example cli -- sync D:\Music --storage disk --dest Music
 cargo run --example cli -- sync D:\Music --playlists D:\Playlists
 ```
 
-From WSL, build with the Windows toolchain and put the build output on the Windows drive:
+To build from WSL, use the Windows toolchain and put the build output on the Windows drive:
 
 ```sh
 cmd.exe /c "set CARGO_TARGET_DIR=C:\Users\<you>\.cache\mtp-windows-target&& cargo run --example cli --manifest-path $(wslpath -w Cargo.toml) -- list"
 ```
 
-## How sync works
+## Source files
 
-Sync is a **one-way mirror**: afterwards, the device folder matches the PC folder.
-
-> **Warning:** files and folders in the device folder that aren't in `<music-dir>` are **deleted**.
-
-1. Scans the local folder and the device folder.
-2. Compares them by relative path, ignoring case, and file size:
-   - same path and size: left alone
-   - same path, different size: deleted and uploaded again
-   - only on the device: deleted (folders are deleted with their contents)
-   - only on the PC: uploaded
-3. Deletes first (to free space), then creates folders, then uploads with per-file progress.
-   If an upload fails, the rest still run and the failures are counted at the end.
-
-Dotfiles, `desktop.ini` and `Thumbs.db` are skipped. Audio files (mp3, flac, m4a, aac, ogg,
-wav, wma) and cover images (jpg, png) are uploaded with their real format, so the device's
-media apps pick them up.
-
-Modified dates are not compared, because many devices report them unreliably. A tag edit
-that keeps a file's size the same won't be synced; delete the file on the device to force it.
-
-## Playlists
-
-PC playlists usually hold paths like `D:\Music\Artist\Album\01 Song.mp3`, which mean nothing
-on the device. So playlists aren't copied as-is; each one is rewritten:
-
-- Every playlist is written to the root of the device folder as UTF-8 `<name>.m3u8`, with
-  entries relative to that folder (`Artist/Album/01 Song.mp3`). Android's media library and
-  most player apps import playlists in this form.
-- Entries can be absolute paths, paths relative to the playlist file, or `file:///` URLs.
-  Matching ignores case. `#EXTINF` lines (title and length) are kept.
-- An entry is skipped if it points outside `<music-dir>` or at a file that isn't there, as
-  are stream URLs. `--dry-run` lists the skipped entries.
-- Playlist files are read as UTF-8 if they are valid UTF-8, otherwise as Latin-1
-  (close to the Windows-1252 that older `.m3u` writers use).
-- Two playlists with the same name get ` (2)`, ` (3)`, ... added.
-- Playlists are uploaded again on every sync, since reordering one doesn't change its size.
-  Deleting a playlist on the PC removes it from the device, like any other file.
-
-## Layout
-
-- `src/wpd.rs`: safe wrapper over the WPD COM API (devices, browsing, upload, delete)
-- `src/sync.rs`: works out the mirror plan without touching the device (unit-tested)
+- `src/wpd.rs`: safe wrapper over the WPD API (find devices, browse, upload, delete)
+- `src/sync.rs`: works out what to change, without touching the device (unit-tested)
 - `src/playlist.rs`: rewrites playlists for the device (unit-tested)
-- `src/mirror.rs`: folder scanning and running the sync (`Mirror::prepare` / `execute`)
+- `src/mirror.rs`: scans the folders and carries out the sync
 - `src/lib.rs`: crate root
-- `examples/cli.rs`: test command line
+- `examples/cli.rs`: the test CLI
 
 ## Tests
 
