@@ -1,11 +1,11 @@
 //! Thin safe wrapper over the Windows Portable Devices (WPD) COM API.
 
-use anyhow::{Context, Result, bail};
-use std::io::Read;
+use anyhow::{Context, Result};
+use std::io::{Read, Write};
 use windows::Win32::Devices::PortableDevices::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
-use windows::core::{GUID, HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
 
 /// Takes ownership of a CoTaskMem-allocated wide string.
 fn take(p: PWSTR) -> String {
@@ -93,12 +93,45 @@ pub struct ObjectInfo {
     pub size: u64,
 }
 
+/// The HRESULT behind a failure from this module, if there is one, so callers can tell
+/// "disconnected" from "full" from "not found" without matching on message text.
+/// Also sees through the `io::Error`s that [`Upload`] and [`Download`] return.
+pub fn hresult(err: &anyhow::Error) -> Option<i32> {
+    err.chain().find_map(|e| {
+        e.downcast_ref::<windows::core::Error>()
+            .or_else(|| {
+                e.downcast_ref::<std::io::Error>()
+                    .and_then(|io| io.get_ref())
+                    .and_then(|inner| inner.downcast_ref::<windows::core::Error>())
+            })
+            .map(|w| w.code().0)
+    })
+}
+
+/// Capacity and free space of one storage, plus how the device describes it.
+#[derive(Debug, Clone)]
+pub struct StorageInfo {
+    pub capacity: u64,
+    pub free: u64,
+    /// As the device reports it, e.g. `FAT32`, `exFAT`; `None` when it doesn't say.
+    pub file_system: Option<String>,
+    /// e.g. "Internal shared storage", "SD card".
+    pub description: Option<String>,
+}
+
 pub struct Device {
     dev: IPortableDevice,
     content: IPortableDeviceContent,
     props: IPortableDeviceProperties,
     info_keys: IPortableDeviceKeyCollection,
 }
+
+// SAFETY: the device is opened through `PortableDeviceFTM`, the free-threaded-marshaler
+// variant of the WPD client, from a multithreaded apartment (see `Com::init`). Its
+// interfaces may be called from any MTA thread, so moving the handle to another thread
+// is sound. `Sync` is deliberately not claimed: callers sharing one `Device` between
+// threads should serialise access themselves.
+unsafe impl Send for Device {}
 
 impl Device {
     pub fn open(id: &str) -> Result<Self> {
@@ -157,12 +190,7 @@ impl Device {
     /// The transfer protocol the device reports, e.g. `MTP: 1.00`, or `MSC:` for a USB
     /// drive that Windows also exposes as a portable device.
     pub fn protocol(&self) -> Result<String> {
-        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
-        unsafe {
-            keys.Add(&WPD_DEVICE_PROTOCOL)?;
-            let v = self.props.GetValues(w!("DEVICE"), &keys)?;
-            Ok(take(v.GetStringValue(&WPD_DEVICE_PROTOCOL)?))
-        }
+        self.device_string(&WPD_DEVICE_PROTOCOL)
     }
 
     pub fn storages(&self) -> Result<Vec<ObjectInfo>> {
@@ -194,6 +222,27 @@ impl Device {
         size: u64,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
+        let mut up = self.begin_upload(parent, name, size)?;
+        let mut buf = vec![0u8; up.buffer_size()];
+        let mut done = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            up.write_all(&buf[..n])
+                .with_context(|| format!("uploading {name}"))?;
+            done += n as u64;
+            progress(done);
+        }
+        up.commit()?;
+        Ok(())
+    }
+
+    /// Starts creating a `size`-byte object `name` under `parent`, to be filled through
+    /// the returned [`Upload`]'s `Write` impl. Nothing is created on the device until
+    /// [`Upload::commit`]; dropping the upload uncommitted cancels it.
+    pub fn begin_upload(&self, parent: &str, name: &str, size: u64) -> Result<Upload> {
         let (content_type, format) = format_for(name);
         let v: IPortableDeviceValues = create(&PortableDeviceValues)?;
         let mut stream: Option<IStream> = None;
@@ -209,32 +258,97 @@ impl Device {
                 .CreateObjectWithPropertiesAndData(&v, &mut stream, &mut buf_size, std::ptr::null_mut())
                 .with_context(|| format!("starting upload of {name}"))?;
         }
-        let stream = stream.context("device returned no stream")?;
-        let mut buf = vec![0u8; (buf_size as usize).clamp(64 * 1024, 4 * 1024 * 1024)];
-        let mut done = 0u64;
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            let mut off = 0usize;
-            while off < n {
-                let mut written = 0u32;
-                unsafe {
-                    stream
-                        .Write(buf[off..].as_ptr() as _, (n - off) as u32, Some(&mut written))
-                        .ok()?
-                };
-                if written == 0 {
-                    bail!("device stopped accepting data for {name}");
-                }
-                off += written as usize;
-            }
-            done += n as u64;
-            progress(done);
+        Ok(Upload {
+            stream: stream.context("device returned no stream")?,
+            name: name.to_string(),
+            buf_size: (buf_size as usize).clamp(64 * 1024, 4 * 1024 * 1024),
+            committed: false,
+        })
+    }
+
+    /// Opens an object's contents for reading.
+    pub fn download(&self, id: &str) -> Result<Download> {
+        let resources = unsafe { self.content.Transfer()? };
+        let mut stream: Option<IStream> = None;
+        let mut optimal = 0u32;
+        unsafe {
+            resources
+                .GetStream(
+                    &HSTRING::from(id),
+                    &WPD_RESOURCE_DEFAULT,
+                    STGM_READ.0,
+                    &mut optimal,
+                    &mut stream,
+                )
+                .with_context(|| format!("opening {id} for reading"))?;
         }
-        unsafe { stream.Commit(STGC_DEFAULT) }.with_context(|| format!("committing {name}"))?;
+        Ok(Download { stream: stream.context("device returned no stream")? })
+    }
+
+    /// Renames an object in place. Many MTP devices allow this; some refuse, which is
+    /// reported as an error rather than ignored.
+    pub fn rename(&self, id: &str, new_name: &str) -> Result<()> {
+        let v: IPortableDeviceValues = create(&PortableDeviceValues)?;
+        unsafe {
+            v.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, &HSTRING::from(new_name))?;
+            let results = self
+                .props
+                .SetValues(&HSTRING::from(id), &v)
+                .with_context(|| format!("renaming {id}"))?;
+            // SetValues succeeds overall and reports per-property failures in `results`.
+            if let Ok(hr) = results.GetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME) {
+                hr.ok().with_context(|| format!("renaming {id} to {new_name}"))?;
+            }
+        }
         Ok(())
+    }
+
+    /// Capacity, free space and description of a storage object (see [`Device::storages`]).
+    pub fn storage_info(&self, storage: &str) -> Result<StorageInfo> {
+        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
+        unsafe {
+            for k in [
+                &WPD_STORAGE_CAPACITY,
+                &WPD_STORAGE_FREE_SPACE_IN_BYTES,
+                &WPD_STORAGE_FILE_SYSTEM_TYPE,
+                &WPD_STORAGE_DESCRIPTION,
+            ] {
+                keys.Add(k)?;
+            }
+            let v = self.props.GetValues(&HSTRING::from(storage), &keys)?;
+            let text = |k| v.GetStringValue(k).map(take).ok().filter(|s: &String| !s.is_empty());
+            Ok(StorageInfo {
+                capacity: v.GetUnsignedLargeIntegerValue(&WPD_STORAGE_CAPACITY)?,
+                free: v.GetUnsignedLargeIntegerValue(&WPD_STORAGE_FREE_SPACE_IN_BYTES)?,
+                file_system: text(&WPD_STORAGE_FILE_SYSTEM_TYPE),
+                description: text(&WPD_STORAGE_DESCRIPTION),
+            })
+        }
+    }
+
+    /// The device's serial number, or an empty string when it doesn't report one.
+    pub fn serial_number(&self) -> Result<String> {
+        self.device_string(&WPD_DEVICE_SERIAL_NUMBER)
+    }
+
+    /// An identifier for the object that stays the same across connections, unlike the
+    /// object id, which the driver may reassign.
+    pub fn persistent_id(&self, id: &str) -> Result<String> {
+        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
+        unsafe {
+            keys.Add(&WPD_OBJECT_PERSISTENT_UNIQUE_ID)?;
+            let v = self.props.GetValues(&HSTRING::from(id), &keys)?;
+            Ok(take(v.GetStringValue(&WPD_OBJECT_PERSISTENT_UNIQUE_ID)?))
+        }
+    }
+
+    fn device_string(&self, key: &windows::Win32::Foundation::PROPERTYKEY) -> Result<String> {
+        let keys: IPortableDeviceKeyCollection = create(&PortableDeviceKeyCollection)?;
+        unsafe {
+            keys.Add(key)?;
+            let v = self.props.GetValues(w!("DEVICE"), &keys)?;
+            Ok(take(v.GetStringValue(key)?))
+        }
     }
 
     /// Deletes objects; folders are deleted with their contents.
@@ -256,6 +370,90 @@ impl Drop for Device {
     }
 }
 
+/// An object being written; see [`Device::begin_upload`].
+pub struct Upload {
+    stream: IStream,
+    name: String,
+    buf_size: usize,
+    committed: bool,
+}
+
+// SAFETY: the stream comes from a device opened through `PortableDeviceFTM` in the MTA
+// (see `Device`), so it may be used from whichever MTA thread owns the `Upload`.
+unsafe impl Send for Upload {}
+
+impl Upload {
+    /// The chunk size the driver asked for, clamped to a sane range.
+    pub fn buffer_size(&self) -> usize {
+        self.buf_size
+    }
+
+    /// Finishes the transfer; the object exists on the device only after this. Returns
+    /// the new object's id.
+    pub fn commit(mut self) -> Result<String> {
+        unsafe { self.stream.Commit(STGC_DEFAULT) }
+            .with_context(|| format!("committing {}", self.name))?;
+        self.committed = true;
+        let data: IPortableDeviceDataStream = self.stream.cast()?;
+        Ok(take(unsafe { data.GetObjectID()? }))
+    }
+}
+
+impl Write for Upload {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let mut written = 0u32;
+        unsafe { self.stream.Write(buf.as_ptr() as _, len, Some(&mut written)) }
+            .ok()
+            .map_err(std::io::Error::other)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("device stopped accepting data for {}", self.name),
+            ));
+        }
+        Ok(written as usize)
+    }
+
+    /// Data goes straight to the driver; there is nothing to flush. Call
+    /// [`Upload::commit`] to finish the object.
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if !self.committed {
+            // Cancels the pending object so a failed or abandoned transfer leaves nothing
+            // half-written behind.
+            let _ = unsafe { self.stream.Revert() };
+        }
+    }
+}
+
+/// An object being read; see [`Device::download`].
+pub struct Download {
+    stream: IStream,
+}
+
+// SAFETY: as for `Upload`.
+unsafe impl Send for Download {}
+
+impl Read for Download {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let mut read = 0u32;
+        unsafe { self.stream.Read(buf.as_mut_ptr() as _, len, Some(&mut read)) }
+            .ok()
+            .map_err(std::io::Error::other)?;
+        Ok(read as usize)
+    }
+}
+
 fn format_for(name: &str) -> (GUID, GUID) {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let audio = |f| (WPD_CONTENT_TYPE_AUDIO, f);
@@ -271,5 +469,21 @@ fn format_for(name: &str) -> (GUID, GUID) {
         "png" => (WPD_CONTENT_TYPE_IMAGE, WPD_OBJECT_FORMAT_PNG),
         "m3u" | "m3u8" => (WPD_CONTENT_TYPE_PLAYLIST, WPD_OBJECT_FORMAT_M3UPLAYLIST),
         _ => (WPD_CONTENT_TYPE_GENERIC_FILE, WPD_OBJECT_FORMAT_UNSPECIFIED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hresult_is_found_directly_and_through_io_errors() {
+        let win = || windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0070_u32 as i32));
+        assert_eq!(hresult(&anyhow::Error::from(win())), Some(0x8007_0070_u32 as i32));
+        let io = std::io::Error::other(win());
+        assert_eq!(hresult(&anyhow::Error::from(io)), Some(0x8007_0070_u32 as i32));
+        let wrapped = anyhow::Error::from(win()).context("uploading x.flac");
+        assert_eq!(hresult(&wrapped), Some(0x8007_0070_u32 as i32));
+        assert_eq!(hresult(&anyhow::anyhow!("no code here")), None);
     }
 }
