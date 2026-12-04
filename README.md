@@ -42,6 +42,25 @@ m.execute(&dev, |event| println!("{event:?}"))?;
 - `Options` sets the folder on the device (default `Music`) and an optional extra folder of
   playlists.
 
+### Lower-level access
+
+For callers that run their own sync logic, `wpd::Device` also exposes the individual
+operations:
+
+- `begin_upload(parent, name, size)` returns an `Upload` that implements `std::io::Write`.
+  The object only exists on the device after `Upload::commit()`, which returns its id;
+  dropping an upload without committing cancels it.
+- `download(id)` returns a `Download` that implements `std::io::Read`.
+- `rename(id, new_name)`, `delete(id)`, `create_folder(parent, name)`.
+- `storage_info(storage)` gives capacity, free space, file system and description.
+- `serial_number()` and `persistent_id(id)` identify a device and its objects across
+  connections.
+- `wpd::hresult(&err)` pulls the Windows error code out of a failure, so callers can tell
+  a disconnected device from a full one.
+
+`Device`, `Upload` and `Download` are `Send`, so they can be used from a worker thread, as
+long as that thread has also called `Com::init`.
+
 ## How sync works
 
 Sync makes the device folder an exact copy of the PC folder. Changes go only from the PC
