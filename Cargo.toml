@@ -3,6 +3,18 @@ name = "mtp-windows"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
+description = "Sync music to MTP devices (phones, music players) from Windows through the Windows Portable Devices API"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/quinnjr/mtp-windows"
+readme = "README.md"
+keywords = ["mtp", "wpd", "windows", "android", "music"]
+categories = ["os::windows-apis", "hardware-support", "multimedia::audio"]
+exclude = ["/.worktrees", "/target"]
+
+# Windows-only: build the docs for Windows targets.
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 [dependencies]
 anyhow = "1"
