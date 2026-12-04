@@ -95,10 +95,17 @@ pub struct ObjectInfo {
 
 /// The HRESULT behind a failure from this module, if there is one, so callers can tell
 /// "disconnected" from "full" from "not found" without matching on message text.
+/// Also sees through the `io::Error`s that [`Upload`] and [`Download`] return.
 pub fn hresult(err: &anyhow::Error) -> Option<i32> {
-    err.chain()
-        .find_map(|e| e.downcast_ref::<windows::core::Error>())
-        .map(|e| e.code().0)
+    err.chain().find_map(|e| {
+        e.downcast_ref::<windows::core::Error>()
+            .or_else(|| {
+                e.downcast_ref::<std::io::Error>()
+                    .and_then(|io| io.get_ref())
+                    .and_then(|inner| inner.downcast_ref::<windows::core::Error>())
+            })
+            .map(|w| w.code().0)
+    })
 }
 
 /// Capacity and free space of one storage, plus how the device describes it.
@@ -462,5 +469,21 @@ fn format_for(name: &str) -> (GUID, GUID) {
         "png" => (WPD_CONTENT_TYPE_IMAGE, WPD_OBJECT_FORMAT_PNG),
         "m3u" | "m3u8" => (WPD_CONTENT_TYPE_PLAYLIST, WPD_OBJECT_FORMAT_M3UPLAYLIST),
         _ => (WPD_CONTENT_TYPE_GENERIC_FILE, WPD_OBJECT_FORMAT_UNSPECIFIED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hresult_is_found_directly_and_through_io_errors() {
+        let win = || windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0070_u32 as i32));
+        assert_eq!(hresult(&anyhow::Error::from(win())), Some(0x8007_0070_u32 as i32));
+        let io = std::io::Error::other(win());
+        assert_eq!(hresult(&anyhow::Error::from(io)), Some(0x8007_0070_u32 as i32));
+        let wrapped = anyhow::Error::from(win()).context("uploading x.flac");
+        assert_eq!(hresult(&wrapped), Some(0x8007_0070_u32 as i32));
+        assert_eq!(hresult(&anyhow::anyhow!("no code here")), None);
     }
 }
